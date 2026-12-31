@@ -1,0 +1,61 @@
+name: e2e-android
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood v0.0.28
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Blood version, check, test, lint
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood lint
+      - name: Build bmirror release
+        run: |
+          blood build --release --opt 3 -o bmirror
+          ls -l bmirror
+      - name: Download scrcpy-server v5.2 and verify SHA-256
+        run: |
+          curl -fsSL -o scrcpy-server-v5.2 https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-server-v5.2
+          echo "24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56  scrcpy-server-v5.2" | sha256sum -c -
+          ls -l scrcpy-server-v5.2
+      - name: Install Playwright core (uses installed Google Chrome)
+        run: |
+          node --version
+          google-chrome --version
+          npm init -y >/dev/null
+          npm install playwright-core@1.49.1
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Android emulator E2E
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          emulator-options: -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -no-snapshot-save
+          disable-animations: true
+          script: bash tests/ci_e2e.sh
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bmirror-e2e
+          path: |
+            /tmp/emulator-demo.bmr
+            bmirror-live.png
+            /tmp/pw-video/*.webm
+            /tmp/bmirror.log
+          if-no-files-found: warn

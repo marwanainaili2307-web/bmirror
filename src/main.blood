@@ -1,0 +1,216 @@
+namespace bmirror
+
+priv fn usage() -> str {
+    r#"bmirror - Android mirror in your browser (Blood + scrcpy v5.2 server)
+
+Usage: bmirror [options]
+  --listen HOST:PORT     HTTP/WS listen address (default 0.0.0.0:8080)
+  --adb-host HOST        ADB server host (default 127.0.0.1)
+  --adb-port PORT        ADB server port (default 5037)
+  --serial SERIAL        device serial (default: first authorized device)
+  --server-jar PATH      scrcpy-server-v5.2 file (default ./scrcpy-server-v5.2)
+  --server-sha256 HEX    pinned server jar SHA-256 (default: official v5.2)
+  --max-size N           scrcpy max_size (default: device native)
+  --video-bit-rate N     scrcpy video_bit_rate (default 8000000)
+  --demo-replay FILE     replay a .bmr stream instead of a device
+  --record FILE          record the stream to a .bmr file (clean stop on SIGINT/SIGTERM)
+  --help                 this text
+"#
+}
+
+priv fn parse_u64_arg(text: str, flag: str) -> u64 fails { BmirrorError } {
+    std.text.parse_u64(text) catch {
+        std.Malformed { .. } => fail .Bad { detail: "${flag} needs a number, got ${text}" }
+        std.Overflow { .. } => fail .Bad { detail: "${flag} number too large: ${text}" }
+    }
+}
+
+priv fn parse_args(args: Vec<str>) -> Config fails { BmirrorError } {
+    let cfg = Config {}
+    let i: u64 = 0
+    loop {
+        if i >= args.len() {
+            break
+        }
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            cfg.listen_port = 0
+            return move cfg
+        }
+        if i + 1 >= args.len() {
+            fail .Bad { detail: "${arg} needs a value" }
+        }
+        let value = args[i + 1]
+        match arg {
+            "--listen" => {
+                let colon = value.find(":") catch { std.NotFound { .. } => fail .Bad { detail: "--listen needs HOST:PORT" } }
+                cfg.listen_host = value[0..colon].clone()
+                cfg.listen_port = parse_u64_arg(value[colon + 1..value.len()], "--listen")?
+            }
+            "--adb-host" => cfg.adb_host = value.clone(),
+            "--adb-port" => cfg.adb_port = parse_u64_arg(value, "--adb-port")?,
+            "--serial" => cfg.serial = .Some(value.clone()),
+            "--server-jar" => cfg.server_jar = value.clone(),
+            "--server-sha256" => cfg.server_sha256 = value.clone(),
+            "--max-size" => cfg.max_size = parse_u64_arg(value, "--max-size")?,
+            "--video-bit-rate" => cfg.video_bit_rate = parse_u64_arg(value, "--video-bit-rate")?,
+            "--demo-replay" => cfg.demo_replay = .Some(value.clone()),
+            "--record" => cfg.record_path = .Some(value.clone()),
+            _ => fail .Bad { detail: "unknown option ${arg} (try --help)" },
+        }
+        i = i + 2
+    }
+    move cfg
+}
+
+priv fn run(cfg: Config) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { BmirrorError } {
+    let shared = Shared {
+        frames: std.sync.Channel.new(120),
+        width: std.sync.Atomic.new(0),
+        height: std.sync.Atomic.new(0),
+        name: std.sync.Mutex.new(""),
+        config: std.sync.Mutex.new(.None),
+        dropped: std.sync.Atomic.new(0),
+        stop: std.sync.Atomic.new(0),
+        recorder: std.sync.Channel.new(1),
+        recorded: std.sync.Atomic.new(0),
+    }
+    errdefer release_shared(move shared)
+    if cfg.demo_replay is .Some(path) {
+        let demo = load_demo(path)?
+        let _ = shared.width.store(demo.width, std.sync.Ordering.SeqCst)
+        let _ = shared.height.store(demo.height, std.sync.Ordering.SeqCst)
+        shared.name.with { mut value => value = "demo-replay" }
+        log_line("demo replay ${path}: ${demo.width}x${demo.height}, ${demo.frames.len()} records")
+        if cfg.record_path is .Some(record) {
+            start_recording(shared, record, demo.width, demo.height)?
+        }
+        let sig_chan = open_signal_watcher()
+        let served = scope {
+            let pump = fork { pump_demo(demo, shared) }
+            let watcher = fork {
+                if sig_chan is .Some(chan) {
+                    watch_signals(shared, chan)
+                }
+            }
+            let served = try serve(cfg, shared, move Option.None)
+            pump.cancel()
+            watcher.cancel()
+            served
+        }
+        match move sig_chan {
+            .Some(chan) => std.sync.Channel.close_drain(move chan) { move w =>
+                let closed = try std.sys.SignalWatcher.close(move w)
+                if closed is .Err(e) {
+                    log_line("signal watcher close failed: ${e}")
+                }
+            },
+            .None => {},
+        }
+        finish_recording(shared)
+        served?
+        release_shared(move shared)
+        return
+    }
+    let scid = (std.time.wall_ns().to_u64() & 0x7fff_ffff) | 1
+    let session = start_device_session(cfg, scid)?
+    let _ = shared.width.store(session.width, std.sync.Ordering.SeqCst)
+    let _ = shared.height.store(session.height, std.sync.Ordering.SeqCst)
+    shared.name.with { mut value => value = session.name.clone() }
+    let video_fd = session.video
+    let control_fd = session.control
+    let shell_fd = session.shell
+    errdefer close_quiet(move shell_fd)
+    let fd_chan: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
+    match fd_chan.send(move video_fd) {
+        .Ok(_) => {},
+        .Err(e) => {
+            match e {
+                .Full { item } => close_quiet(move item),
+                .Closed { item } => close_quiet(move item),
+            }
+        }
+    }
+    errdefer std.sync.Channel.close_drain(move fd_chan) { move fd => close_quiet(move fd) }
+    if cfg.record_path is .Some(record) {
+        let recording = try start_recording(shared, record, session.width, session.height)
+        if recording is .Err(e) {
+            close_quiet(move control_fd)
+            fail e
+        }
+    }
+    let sig_chan = open_signal_watcher()
+    let served = scope {
+        let pump = fork {
+            let received = try fd_chan.recv()
+            match move received {
+                .Ok(fd) => {
+                    let result = try pump_device_video(move fd, shared)
+                    if result is .Err(e) {
+                        log_line("video pump ended: ${e}")
+                    }
+                }
+                .Err(_) => {},
+            }
+        }
+        let watcher = fork {
+            if sig_chan is .Some(chan) {
+                watch_signals(shared, chan)
+            }
+        }
+        let served = try serve(cfg, shared, move Option.Some(control_fd))
+        pump.cancel()
+        watcher.cancel()
+        served
+    }
+    match move sig_chan {
+        .Some(chan) => std.sync.Channel.close_drain(move chan) { move w =>
+            let closed = try std.sys.SignalWatcher.close(move w)
+            if closed is .Err(e) {
+                log_line("signal watcher close failed: ${e}")
+            }
+        },
+        .None => {},
+    }
+    finish_recording(shared)
+    let serve_error: Option<str> = match served {
+        .Ok(_) => .None,
+        .Err(e) => .Some("${e}"),
+    }
+    std.sync.Channel.close_drain(move fd_chan) { move fd => close_quiet(move fd) }
+    close_quiet(move shell_fd)
+    release_shared(move shared)
+    if serve_error is .Some(detail) {
+        log_line("serve failed: ${detail}")
+        std.sys.Process.exit(1)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let rest: Vec<str> = []
+        for i in 0..args.len() {
+            rest.push(args[i].clone())
+        }
+        let parsed = try parse_args(rest)
+        let cfg = match parsed {
+            .Ok(c) => c,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bmirror: ${e}")
+                std.sys.Stdio.eprintln(usage())
+                return 2
+            }
+        }
+        if cfg.listen_port == 0 {
+            std.sys.Stdio.write_out(usage()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let result = try run(cfg)
+        if result is .Err(e) {
+            std.sys.Stdio.eprintln("bmirror: ${e}")
+            return 1
+        }
+        0
+    }
+}

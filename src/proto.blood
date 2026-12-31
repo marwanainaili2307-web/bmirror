@@ -1,0 +1,357 @@
+namespace bmirror
+
+// Pure wire-format code: ADB smart socket, scrcpy v5.2 control/device
+// messages, RFC 6455 framing, and the bmirror WS/.bmr envelopes.
+// No I/O here; everything is unit-tested byte-for-byte.
+
+// ---- shared frame type -------------------------------------------------
+
+pub struct Frame {
+    pub pts_us: u64 = 0,
+    pub flags: u8 = 0, // bit0 = config (SPS/PPS), bit1 = keyframe
+    pub payload: Vec<u8> = [],
+}
+
+pub const FLAG_CONFIG: u8 = 1
+pub const FLAG_KEYFRAME: u8 = 2
+
+// ---- big-endian readers --------------------------------------------------
+
+pub fn be16(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 8) | b[at + 1].to_u64()
+}
+
+pub fn be32(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+pub fn be64(b: [u8], at: u64) -> u64 {
+    (be32(b, at) << 32) | be32(b, at + 4)
+}
+
+pub fn le32(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+}
+
+// ---- ADB smart socket ----------------------------------------------------
+
+// "%04x" + payload, e.g. host:devices -> "000chost:devices"
+pub fn adb_request(payload: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(payload.len(), 4, std.enc.Case.Lower)
+    out.push_str(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// sync SEND header: "SEND" + u32le(len) + "<path>,<mode-octal>"
+pub fn sync_send_header(path: str, mode: u64) -> Vec<u8> {
+    let spec = "${path},${mode}"
+    let out = std.bytes.Bytes.new()
+    out.push_str("SEND")
+    out.push_u32_le(spec.len().to_u32())
+    out.push_str(spec)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn sync_data_header(len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("DATA")
+    out.push_u32_le(len.to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn sync_done(mtime: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("DONE")
+    out.push_u32_le(mtime.to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- scrcpy v5.2 control messages (client -> device) ---------------------
+// Layouts verified against Genymobile/scrcpy v5.2 app/src/control_msg.c
+// sc_control_msg_serialize() and control_msg.h enum order.
+
+pub const CTRL_INJECT_KEYCODE: u8 = 0
+pub const CTRL_INJECT_TEXT: u8 = 1
+pub const CTRL_INJECT_TOUCH: u8 = 2
+pub const CTRL_INJECT_SCROLL: u8 = 3
+pub const CTRL_BACK_OR_SCREEN_ON: u8 = 4
+pub const CTRL_GET_CLIPBOARD: u8 = 8
+pub const CTRL_SET_CLIPBOARD: u8 = 9
+pub const CTRL_RESET_VIDEO: u8 = 17
+
+pub const ACTION_DOWN: u8 = 0
+pub const ACTION_UP: u8 = 1
+pub const ACTION_MOVE: u8 = 2
+
+// 14 bytes: type, action, keycode u32be, repeat u32be, metastate u32be
+pub fn ctrl_keycode(action: u8, keycode: u64, metastate: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(CTRL_INJECT_KEYCODE)
+    out.push_byte(action)
+    out.push_u32_be(keycode.to_u32())
+    out.push_u32_be(0)
+    out.push_u32_be(metastate.to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// type, u32be len, utf8 (truncated to 300 bytes per SC_CONTROL_MSG_INJECT_TEXT_MAX_LENGTH)
+pub fn ctrl_text(text: [u8]) -> Vec<u8> {
+    let n = if text.len() > 300 { 300 } else { text.len() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(CTRL_INJECT_TEXT)
+    out.push_u32_be(n.to_u32())
+    out.push_bytes(text[0..n])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// 32 bytes: type, action, pointer_id u64be (-1 = mouse), x i32be, y i32be,
+// screen w u16be, screen h u16be, pressure u16be fixed-point (1.0 = 0xffff),
+// action_button u32be, buttons u32be. Button 1 = AMOTION_EVENT_BUTTON_PRIMARY.
+pub fn ctrl_touch(action: u8, x: u64, y: u64, screen_w: u64, screen_h: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(CTRL_INJECT_TOUCH)
+    out.push_byte(action)
+    out.push_u64_be(0xffff_ffff_ffff_ffff)
+    out.push_u32_be(x.to_u32())
+    out.push_u32_be(y.to_u32())
+    out.push_u16_be(screen_w.to_u16())
+    out.push_u16_be(screen_h.to_u16())
+    out.push_u16_be(if action == ACTION_UP { 0 } else { 0xffff })
+    out.push_u32_be(if action == ACTION_MOVE { 0 } else { 1 })
+    out.push_u32_be(if action == ACTION_UP { 0 } else { 1 })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// 2 bytes: type, action (BACK key; screen-on only on down)
+pub fn ctrl_back(action: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(CTRL_BACK_OR_SCREEN_ON)
+    out.push_byte(action)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// 2 bytes: type, copy_key (0 = none)
+pub fn ctrl_get_clipboard() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(CTRL_GET_CLIPBOARD)
+    out.push_byte(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// type, sequence u64be, paste u8, u32be len, utf8
+pub fn ctrl_set_clipboard(sequence: u64, paste: bool, text: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(CTRL_SET_CLIPBOARD)
+    out.push_u64_be(sequence)
+    out.push_byte(if paste { 1 } else { 0 })
+    out.push_u32_be(text.len().to_u32())
+    out.push_bytes(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- browser -> server control envelope ----------------------------------
+// [0x01 touch][action u8][x u32be][y u32be][w u32be][h u32be]
+// [0x02 key][action u8][keycode u32be][metastate u32be]
+// [0x03 text][utf8...]
+// [0x04 button][id u8]  1=back 2=home(3) 3=recents(187)
+// [0x05 clipboard-set][utf8...]
+// [0x06 clipboard-get]
+// Returns the exact scrcpy control bytes to write (possibly two packets
+// concatenated for button down+up), or empty for unknown/short input.
+pub fn browser_control_to_scrcpy(msg: [u8], clipboard_seq: u64) -> Vec<u8> {
+    if msg.len() == 0 {
+        return []
+    }
+    match msg[0] {
+        1 => {
+            if msg.len() < 18 {
+                return []
+            }
+            ctrl_touch(msg[1], be32(msg, 2), be32(msg, 6), be32(msg, 10), be32(msg, 14))
+        }
+        2 => {
+            if msg.len() < 10 {
+                return []
+            }
+            ctrl_keycode(msg[1], be32(msg, 2), be32(msg, 6))
+        }
+        3 => ctrl_text(msg[1..msg.len()]),
+        4 => {
+            if msg.len() < 2 {
+                return []
+            }
+            match msg[1] {
+                1 => {
+                    let out = std.bytes.Bytes.new()
+                    out.push_bytes(ctrl_back(ACTION_DOWN))
+                    out.push_bytes(ctrl_back(ACTION_UP))
+                    std.bytes.Bytes.into_vec(move out)
+                }
+                2 => key_tap(3),
+                3 => key_tap(187),
+                _ => [],
+            }
+        }
+        5 => ctrl_set_clipboard(clipboard_seq, true, msg[1..msg.len()]),
+        6 => ctrl_get_clipboard(),
+        _ => [],
+    }
+}
+
+priv fn key_tap(keycode: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ctrl_keycode(ACTION_DOWN, keycode, 0))
+    out.push_bytes(ctrl_keycode(ACTION_UP, keycode, 0))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- server -> browser envelope ------------------------------------------
+// [0x01 video][pts_us u64be][flags u8][annexb payload]
+// [0x02 clipboard][utf8]
+// [0x03 meta][width u32be][height u32be][device name utf8]
+
+pub fn ws_video_payload(move frame: Frame) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(frame.payload.len() + 10)
+    out.push_byte(1)
+    out.push_u64_be(frame.pts_us)
+    out.push_byte(frame.flags)
+    out.push_bytes(frame.payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ws_meta_payload(width: u64, height: u64, name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(3)
+    out.push_u32_be(width.to_u32())
+    out.push_u32_be(height.to_u32())
+    out.push_str(name)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ws_clipboard_payload(text: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(2)
+    out.push_bytes(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- RFC 6455 -------------------------------------------------------------
+
+pub fn ws_accept_key(client_key: str) -> str {
+    let material = "${client_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let digest = std.crypto.sha1(std.bytes.of_str(material))
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+// Server->client frame: FIN + opcode, unmasked, 7/16/64-bit length.
+pub fn ws_encode(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 10)
+    out.push_byte(0x80 | opcode)
+    if payload.len() < 126 {
+        out.push_byte(payload.len().to_u8())
+    } else if payload.len() <= 0xffff {
+        out.push_byte(126)
+        out.push_u16_be(payload.len().to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(payload.len())
+    }
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy)
+pub struct WsHeader {
+    pub fin: bool = false,
+    pub opcode: u8 = 0,
+    pub masked: bool = false,
+    pub payload_len: u64 = 0,
+    pub header_len: u64 = 0, // including mask key when masked
+    pub mask: [u8; 4] = [0, 0, 0, 0],
+}
+
+// Parse a client frame header; None when more bytes are needed.
+pub fn ws_parse_header(b: [u8]) -> Option<WsHeader> {
+    if b.len() < 2 {
+        return .None
+    }
+    let fin = (b[0] & 0x80) != 0
+    let opcode = b[0] & 0x0f
+    let masked = (b[1] & 0x80) != 0
+    let len7 = (b[1] & 0x7f).to_u64()
+    let at: u64 = 2
+    let payload_len: u64 = len7
+    if len7 == 126 {
+        if b.len() < 4 {
+            return .None
+        }
+        payload_len = be16(b, 2)
+        at = 4
+    } else if len7 == 127 {
+        if b.len() < 10 {
+            return .None
+        }
+        payload_len = be64(b, 2)
+        at = 10
+    }
+    let mask: [u8; 4] = [0, 0, 0, 0]
+    if masked {
+        if b.len() < at + 4 {
+            return .None
+        }
+        mask = [b[at], b[at + 1], b[at + 2], b[at + 3]]
+        at = at + 4
+    }
+    .Some(WsHeader { fin, opcode, masked, payload_len, header_len: at, mask })
+}
+
+// Unmask payload in place into a fresh Vec.
+pub fn ws_unmask(payload: [u8], mask: [u8; 4]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(payload.len())
+    for i in 0..payload.len() {
+        out.push_byte(payload[i] ^ mask[i % 4])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- scrcpy video packet header ------------------------------------------
+// send_frame_meta=true: 12-byte header, u64be pts|flags, u32be packet size.
+// Flag bits (Streamer.java): config = 1<<62, keyframe = 1<<61, session = 1<<63
+// (session meta is a separate 12-byte record: u32be flags, u32be w, u32be h).
+
+@derive(Copy)
+pub struct PacketMeta {
+    pub pts_us: u64 = 0,
+    pub flags: u8 = 0,
+    pub size: u64 = 0,
+    pub is_session: bool = false,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+}
+
+pub fn parse_packet_header(b: [u8]) -> PacketMeta {
+    let first = be32(b, 0)
+    if (first & 0x8000_0000) != 0 {
+        return PacketMeta { is_session: true, width: be32(b, 4), height: be32(b, 8), ..PacketMeta {} }
+    }
+    let pts_and_flags = be64(b, 0)
+    let flags: u8 = 0
+    if (pts_and_flags & (1 << 62)) != 0 {
+        flags = flags | FLAG_CONFIG
+    }
+    if (pts_and_flags & (1 << 61)) != 0 {
+        flags = flags | FLAG_KEYFRAME
+    }
+    PacketMeta {
+        pts_us: pts_and_flags & 0x1fff_ffff_ffff_ffff,
+        flags,
+        size: be32(b, 8),
+        ..PacketMeta {}
+    }
+}
+
+/// 1 byte: RESET_VIDEO asks the encoder for a fresh config + keyframe.
+pub fn ctrl_reset_video() -> Vec<u8> {
+    [CTRL_RESET_VIDEO]
+}

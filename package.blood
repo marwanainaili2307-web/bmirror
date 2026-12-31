@@ -1,0 +1,6 @@
+Package {
+    name: "bmirror"
+    version: "0.1.0"
+    entry: "bmirror.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Process, .Scheduler, .Stdio]
+}

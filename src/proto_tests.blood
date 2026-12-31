@@ -1,0 +1,30 @@
+namespace bmirror
+
+test "adb request framing" {
+    assert std.enc.hex_str(adb_request("host:devices")) == std.enc.hex_str(std.bytes.of_str("000chost:devices"))
+}
+
+test "touch packet is exact v5.2 layout" {
+    let pkt = ctrl_touch(ACTION_DOWN, 100, 200, 1080, 2400)
+    assert pkt.len() == 32
+    assert std.enc.hex_str(pkt) == "0200ffffffffffffffff00000064000000c804380960ffff0000000100000001"
+}
+
+test "keycode and back packets" {
+    assert std.enc.hex_str(ctrl_keycode(ACTION_DOWN, 66, 0)) == "0000000000420000000000000000"
+    assert std.enc.hex_str(ctrl_back(ACTION_UP)) == "0401"
+}
+
+test "websocket accept key RFC6455 example" {
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "scrcpy packet header flags" {
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_u64_be((1 << 62))
+    hdr.push_u32_be(37)
+    let meta = parse_packet_header(std.bytes.Bytes.into_vec(move hdr))
+    assert meta.flags == FLAG_CONFIG
+    assert meta.size == 37
+    assert !meta.is_session
+}

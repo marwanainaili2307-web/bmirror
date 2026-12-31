@@ -1,0 +1,167 @@
+namespace bmirror
+
+// Embedded zero-external-dependency WebCodecs UI. Served verbatim at GET /.
+pub fn index_page() -> str {
+    r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>bmirror</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0b0d;--panel:#16161a;--line:#26262c;--text:#f2f2f4;--muted:#9a9aa3;--accent:#e5484d}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,sans-serif;min-height:100dvh;display:flex;flex-direction:column}
+header{display:flex;gap:16px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+header b{font-size:16px;letter-spacing:.02em}header b span{color:var(--accent)}
+#hud{color:var(--muted);font-variant-numeric:tabular-nums}#status{margin-left:auto;color:var(--muted)}
+main{flex:1;display:flex;align-items:center;justify-content:center;padding:16px;min-height:0}
+#screen{background:#000;border:1px solid var(--line);border-radius:18px;max-width:min(96vw,520px);max-height:calc(100dvh - 170px);width:auto;height:auto;touch-action:none;cursor:pointer;box-shadow:0 18px 50px rgba(0,0,0,.55)}
+footer{display:flex;gap:8px;justify-content:center;align-items:center;padding:10px 16px 16px;flex-wrap:wrap}
+button{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:999px;padding:9px 18px;font:inherit;cursor:pointer}
+button:active{border-color:var(--accent)}button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#clip{color:var(--muted);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+</style></head><body>
+<header><b>b<span>mirror</span></b><div id="hud">fps - · decode - ms · - kbps</div><div id="status">connecting…</div></header>
+<main><canvas id="screen" width="320" height="240" tabindex="0" aria-label="Android screen"></canvas></main>
+<footer>
+<button id="back" type="button">Back</button>
+<button id="home" type="button">Home</button>
+<button id="recents" type="button">Recents</button>
+<button id="sendclip" type="button">Send clipboard</button>
+<button id="getclip" type="button">Get clipboard</button>
+<span id="clip"></span>
+</footer>
+<script>
+"use strict";
+const canvas=document.getElementById("screen"),ctx=canvas.getContext("2d");
+const hud=document.getElementById("hud"),statusEl=document.getElementById("status"),clipEl=document.getElementById("clip");
+const state={supported:typeof VideoDecoder!=="undefined",frames:0,decoded:0,errors:0,bytes:0,decodeMs:0,meta:null,codec:null};
+window.__bmirror=state;
+let decoder=null,configPayload=null,needKey=true,lastHud=performance.now(),hudFrames=0,hudBytes=0;
+function setStatus(s){statusEl.textContent=s;state.status=s;}
+function findSps(data){
+  for(let i=0;i+4<data.length;i++){
+    let off=-1;
+    if(data[i]===0&&data[i+1]===0&&data[i+2]===0&&data[i+3]===1)off=i+4;
+    else if(data[i]===0&&data[i+1]===0&&data[i+2]===1)off=i+3;
+    if(off>0&&(data[off]&31)===7&&off+3<data.length){
+      const hex=n=>n.toString(16).padStart(2,"0").toUpperCase();
+      return "avc1."+hex(data[off+1])+hex(data[off+2])+hex(data[off+3]);
+    }
+  }
+  return null;
+}
+async function ensureDecoder(){
+  if(decoder||!configPayload||!state.meta)return;
+  const codec=findSps(configPayload);
+  if(!codec){setStatus("no SPS in config");return;}
+  state.codec=codec;
+  if(!state.supported){setStatus("WebCodecs unavailable in this browser");return;}
+  const support=await VideoDecoder.isConfigSupported({codec,optimizeForLatency:true});
+  state.configSupported=!!support.supported;
+  if(!support.supported){setStatus("decoder unsupported: "+codec);return;}
+  decoder=new VideoDecoder({
+    output(frame){
+      const t0=performance.now();
+      if(canvas.width!==frame.displayWidth||canvas.height!==frame.displayHeight){
+        canvas.width=frame.displayWidth;canvas.height=frame.displayHeight;
+      }
+      ctx.drawImage(frame,0,0);
+      frame.close();
+      state.decoded++;hudFrames++;
+      state.decodeMs=state.decodeMs*0.9+(performance.now()-t0)*0.1;
+      setStatus("live · "+codec);
+    },
+    error(e){state.errors++;setStatus("decode error: "+e.message);decoder=null;needKey=true;}
+  });
+  decoder.configure({codec,optimizeForLatency:true});
+}
+const ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/ws");
+ws.binaryType="arraybuffer";
+ws.onopen=()=>setStatus(state.supported?"connected, waiting for video…":"WebCodecs unavailable");
+ws.onclose=()=>setStatus("disconnected");
+ws.onerror=()=>setStatus("websocket error");
+ws.onmessage=async ev=>{
+  const buf=new Uint8Array(ev.data);
+  if(buf.length===0)return;
+  const type=buf[0];
+  if(type===3&&buf.length>=9){
+    const dv=new DataView(ev.data);
+    state.meta={width:dv.getUint32(1),height:dv.getUint32(5),
+      name:new TextDecoder().decode(buf.subarray(9))};
+    canvas.width=state.meta.width;canvas.height=state.meta.height;
+    setStatus("connected · "+state.meta.name+" "+state.meta.width+"×"+state.meta.height);
+    await ensureDecoder();
+    return;
+  }
+  if(type===2){
+    const text=new TextDecoder().decode(buf.subarray(1));
+    clipEl.textContent="device clipboard: "+text;
+    state.clipboard=text;
+    if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(text).catch(()=>{});
+    return;
+  }
+  if(type!==1||buf.length<10)return;
+  const dv=new DataView(ev.data);
+  const pts=Number(dv.getBigUint64(1)),flags=buf[9],payload=buf.subarray(10);
+  state.frames++;state.bytes+=payload.length;hudBytes+=payload.length;
+  if(flags&1){configPayload=payload.slice();await ensureDecoder();return;}
+  if(!decoder){await ensureDecoder();if(!decoder)return;}
+  const key=!!(flags&2);
+  if(needKey&&!key)return;
+  needKey=false;
+  try{
+    decoder.decode(new EncodedVideoChunk({type:key?"key":"delta",timestamp:pts,data:payload}));
+  }catch(e){state.errors++;setStatus("decode throw: "+e.message);needKey=true;}
+};
+setInterval(()=>{
+  const now=performance.now(),dt=(now-lastHud)/1000;
+  if(dt>0){
+    hud.textContent="fps "+(hudFrames/dt).toFixed(0)+" · decode "+state.decodeMs.toFixed(1)+" ms · "+
+      Math.round(hudBytes*8/dt/1000)+" kbps · decoded "+state.decoded;
+  }
+  lastHud=now;hudFrames=0;hudBytes=0;
+},500);
+function send(bytes){if(ws.readyState===1)ws.send(bytes);}
+function touch(action,ev){
+  if(!state.meta)return;
+  const r=canvas.getBoundingClientRect();
+  const x=Math.max(0,Math.min(state.meta.width-1,Math.round((ev.clientX-r.left)/r.width*state.meta.width)));
+  const y=Math.max(0,Math.min(state.meta.height-1,Math.round((ev.clientY-r.top)/r.height*state.meta.height)));
+  const b=new Uint8Array(18),dv=new DataView(b.buffer);
+  b[0]=1;b[1]=action;dv.setUint32(2,x);dv.setUint32(6,y);
+  dv.setUint32(10,state.meta.width);dv.setUint32(14,state.meta.height);
+  send(b);
+}
+let pointerDown=false;
+canvas.addEventListener("pointerdown",ev=>{pointerDown=true;canvas.setPointerCapture(ev.pointerId);canvas.focus();touch(0,ev);});
+canvas.addEventListener("pointermove",ev=>{if(pointerDown)touch(2,ev);});
+canvas.addEventListener("pointerup",ev=>{pointerDown=false;touch(1,ev);});
+canvas.addEventListener("pointercancel",ev=>{pointerDown=false;touch(1,ev);});
+const keyMap={Enter:66,Backspace:67,Tab:61,Escape:111,Delete:112,ArrowUp:19,ArrowDown:20,ArrowLeft:21,ArrowRight:22,Home:122,End:123,PageUp:92,PageDown:93};
+document.addEventListener("keydown",ev=>{
+  if(ev.metaKey||ev.ctrlKey||ev.altKey)return;
+  if(keyMap[ev.key]!==undefined){
+    ev.preventDefault();
+    const b=new Uint8Array(10),dv=new DataView(b.buffer);
+    b[0]=2;b[1]=0;dv.setUint32(2,keyMap[ev.key]);dv.setUint32(6,0);send(b);
+    b[1]=1;send(b);
+  }else if(ev.key.length===1){
+    const text=new TextEncoder().encode(ev.key);
+    const b=new Uint8Array(1+text.length);b[0]=3;b.set(text,1);send(b);
+  }
+});
+function button(id){send(new Uint8Array([4,id]));}
+document.getElementById("back").onclick=()=>button(1);
+document.getElementById("home").onclick=()=>button(2);
+document.getElementById("recents").onclick=()=>button(3);
+document.getElementById("getclip").onclick=()=>send(new Uint8Array([6]));
+document.getElementById("sendclip").onclick=async()=>{
+  try{
+    const text=await navigator.clipboard.readText();
+    const bytes=new TextEncoder().encode(text);
+    const b=new Uint8Array(1+bytes.length);b[0]=5;b.set(bytes,1);send(b);
+    clipEl.textContent="clipboard sent ("+bytes.length+" B)";
+  }catch(e){clipEl.textContent="clipboard read blocked: "+e.message;}
+};
+</script></body></html>
+"#
+}

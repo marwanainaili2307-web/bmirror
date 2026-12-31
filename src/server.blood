@@ -1,0 +1,282 @@
+namespace bmirror
+
+// Pure-Blood HTTP + RFC 6455 WebSocket server. One WS viewer at a time
+// (Phase 1); plain HTTP requests are served between viewer sessions.
+
+priv fn http_response(status: str, content_type: str, body: [u8]) -> Vec<u8> {
+    let head = "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(head.len() + body.len())
+    out.push_str(head)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn header_value(request: str, name: str) -> Option<str> {
+    for line in request.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with(name) {
+            let colon = line.find(":") catch { std.NotFound { .. } => return .None }
+            return .Some(trim_str(line[colon + 1..line.len()]))
+        }
+    }
+    .None
+}
+
+priv fn read_http_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { BmirrorError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let text = bytes_to_str_lossy(buf.view_of())
+        if text.contains("\r\n\r\n") {
+            return text
+        }
+        if buf.len() > 16384 {
+            fail .Bad { detail: "HTTP head too large" }
+        }
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => fail .Io }
+        if got == 0 {
+            fail .Io
+        }
+    }
+}
+
+pub fn serve(cfg: Config, shared: Shared, move control: Option<std.os.Fd>) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { BmirrorError } {
+    let control_slot = move control
+    errdefer {
+        match move control_slot {
+            .Some(fd) => close_quiet(move fd),
+            .None => {},
+        }
+    }
+    let addr = parse_ipv4(cfg.listen_host, cfg.listen_port)?
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, ..std.sys.ListenOptions {} }) catch {
+        std.sys.IoError { .. } => fail .Io
+    }
+    log_line("listening on http://${cfg.listen_host}:${cfg.listen_port}/")
+    defer close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { std.sys.IoError { .. } => fail .Io }
+    loop {
+        if shared.stop.load(std.sync.Ordering.SeqCst) != 0 {
+            log_line("serve stopping")
+            match move control_slot {
+                .Some(fd) => close_quiet(move fd),
+                .None => {},
+            }
+            return
+        }
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        let client = match move accepted {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                sleep_ms(50)
+                continue
+            }
+        }
+        let handled = try handle_client(client, shared, mut control_slot)
+        if handled is .Err(e) {
+            log_line("client ended: ${e}")
+        }
+        close_quiet(move client)
+    }
+}
+
+priv fn handle_client(fd: std.os.Fd, shared: Shared, mut control_slot: Option<std.os.Fd>) needs { std.sys.Net, std.sys.Stdio } fails { BmirrorError } {
+    let request = read_http_head(fd)?
+    let first_line = request.lines()[0]
+    let parts = first_line.split(" ")
+    if parts.len() < 2 {
+        send_all(fd, http_response("400 Bad Request", "text/plain", std.bytes.of_str("bad request")))?
+        return
+    }
+    let path = parts[1]
+    if path == "/" || path == "/index.html" {
+        send_all(fd, http_response("200 OK", "text/html; charset=utf-8", std.bytes.of_str(index_page())))? 
+        return
+    }
+    if path == "/health" {
+        let body = "{\"ok\":true,\"width\":${shared.width.load(std.sync.Ordering.SeqCst)},\"height\":${shared.height.load(std.sync.Ordering.SeqCst)},\"dropped\":${shared.dropped.load(std.sync.Ordering.SeqCst)}}"
+        send_all(fd, http_response("200 OK", "application/json", std.bytes.of_str(body)))?
+        return
+    }
+    if path != "/ws" {
+        send_all(fd, http_response("404 Not Found", "text/plain", std.bytes.of_str("not found")))?
+        return
+    }
+    let key = header_value(request, "sec-websocket-key:") ?? ""
+    if key.len() == 0 {
+        send_all(fd, http_response("400 Bad Request", "text/plain", std.bytes.of_str("missing Sec-WebSocket-Key")))?
+        return
+    }
+    let accept = ws_accept_key(key)
+    let head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+    send_all(fd, std.bytes.of_str(head))?
+    log_line("websocket viewer connected")
+    ws_session(fd, shared, mut control_slot)?
+    log_line("websocket viewer disconnected")
+}
+
+priv fn ws_send(fd: std.os.Fd, opcode: u8, payload: [u8]) needs { std.sys.Net } fails { BmirrorError } {
+    send_all(fd, ws_encode(opcode, payload))?
+}
+
+priv fn ws_session(fd: std.os.Fd, shared: Shared, mut control_slot: Option<std.os.Fd>) needs { std.sys.Net, std.sys.Stdio } fails { BmirrorError } {
+    set_nonblocking(fd, true)?
+    if control_slot is .Some(control_fd) {
+        set_nonblocking(control_fd, true)?
+    }
+    // Drop stale queued frames; the viewer starts at the next keyframe.
+    loop {
+        let stale = shared.frames.try_recv()
+        if stale is .Err(_) {
+            break
+        }
+    }
+    if control_slot is .Some(control_fd) {
+        let reset = try send_all(control_fd, ctrl_reset_video())
+        if reset is .Err(e) {
+            log_line("reset-video failed: ${e}")
+        }
+    }
+    let name = shared.name.with { mut value => value.clone() }
+    ws_send(fd, 2, ws_meta_payload(
+        shared.width.load(std.sync.Ordering.SeqCst),
+        shared.height.load(std.sync.Ordering.SeqCst),
+        name,
+    ))?
+    let cached = shared.config.with { mut slot =>
+        if slot is .Some(frame) {
+            Option.Some(Frame { pts_us: frame.pts_us, flags: frame.flags, payload: frame.payload.clone() })
+        } else {
+            Option.None
+        }
+    }
+    if cached is .Some(frame) {
+        ws_send(fd, 2, ws_video_payload(move frame))?
+    }
+    let need_key = true
+    let clipboard_seq: u64 = 1
+    let ws_in: Vec<u8> = []
+    let frag_opcode: u8 = 0
+    let frag: Vec<u8> = []
+    let device_in: Vec<u8> = []
+    loop {
+        // Drain browser -> server control frames.
+        let incoming = read_some(fd, 65536)?
+        if incoming is .Some(chunk) {
+            if chunk.len() == 0 {
+                return
+            }
+            for byte in chunk {
+                ws_in.push(byte)
+            }
+        }
+        loop {
+            let header = ws_parse_header(ws_in)
+            if header is .None {
+                break
+            }
+            let h = header ?? WsHeader {}
+            if ws_in.len() < h.header_len + h.payload_len {
+                break
+            }
+            let payload = ws_unmask(ws_in[h.header_len..h.header_len + h.payload_len], h.mask)
+            ws_in = ws_in[h.header_len + h.payload_len..ws_in.len()].to_vec()
+            if h.opcode == 8 {
+                let closed = try ws_send(fd, 8, [])
+                if closed is .Err(e) {
+                    log_line("ws close reply failed: ${e}")
+                }
+                return
+            }
+            if h.opcode == 9 {
+                ws_send(fd, 10, payload)?
+                continue
+            }
+            if h.opcode == 1 || h.opcode == 2 {
+                frag_opcode = h.opcode
+                frag = payload
+            } else if h.opcode == 0 {
+                for byte in payload {
+                    frag.push(byte)
+                }
+            } else {
+                continue
+            }
+            if !h.fin {
+                continue
+            }
+            if frag_opcode == 2 && frag.len() > 0 {
+                let packet = browser_control_to_scrcpy(frag, clipboard_seq)
+                if frag[0] == 5 {
+                    clipboard_seq = clipboard_seq + 1
+                }
+                if packet.len() > 0 {
+                    if control_slot is .Some(control_fd) {
+                        send_all(control_fd, packet)?
+                    } else {
+                        log_line("demo control packet ${packet.len()} bytes: ${std.enc.hex_str(packet)}")
+                    }
+                }
+            }
+            frag = []
+            frag_opcode = 0
+        }
+        // Drain device -> browser messages (clipboard) without blocking.
+        if control_slot is .Some(control_fd) {
+            let incoming = read_some(control_fd, 65536)?
+            if incoming is .Some(chunk) {
+                for byte in chunk {
+                    device_in.push(byte)
+                }
+            }
+            loop {
+                if device_in.len() == 0 {
+                    break
+                }
+                match device_in[0] {
+                    0 => {
+                        if device_in.len() < 5 {
+                            break
+                        }
+                        let n = be32(device_in, 1)
+                        if device_in.len() < 5 + n {
+                            break
+                        }
+                        ws_send(fd, 2, ws_clipboard_payload(device_in[5..5 + n]))?
+                        device_in = device_in[5 + n..device_in.len()].to_vec()
+                    }
+                    1 => {
+                        if device_in.len() < 9 {
+                            break
+                        }
+                        device_in = device_in[9..device_in.len()].to_vec()
+                    }
+                    2 => {
+                        if device_in.len() < 5 {
+                            break
+                        }
+                        let n = be16(device_in, 3)
+                        if device_in.len() < 5 + n {
+                            break
+                        }
+                        device_in = device_in[5 + n..device_in.len()].to_vec()
+                    }
+                    _ => {
+                        device_in = []
+                    }
+                }
+            }
+        }
+        // Forward one video frame, pacing the loop when idle.
+        let received = shared.frames.recv_timeout(2_000_000)
+        if received is .Ok(frame) {
+            if (frame.flags & FLAG_CONFIG) != 0 {
+                ws_send(fd, 2, ws_video_payload(move frame))?
+            } else if need_key && (frame.flags & FLAG_KEYFRAME) == 0 {
+                continue
+            } else {
+                need_key = false
+                ws_send(fd, 2, ws_video_payload(move frame))?
+            }
+        }
+    }
+}

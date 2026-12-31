@@ -1,0 +1,327 @@
+namespace bmirror
+
+// Pure-Blood ADB smart-socket client + scrcpy v5.2 server launch.
+// Protocol: 4-hex-digit length-prefixed requests, OKAY/FAIL replies;
+// sync SEND/DATA/DONE file push; shell: launch; localabstract: sockets.
+
+pub const SCRCPY_VERSION: str = "5.2"
+pub const DEVICE_SERVER_PATH: str = "/data/local/tmp/bmirror-server.jar"
+
+pub struct DeviceSession {
+    pub video: std.os.Fd,
+    pub control: std.os.Fd,
+    pub shell: std.os.Fd,
+    pub width: u64,
+    pub height: u64,
+    pub name: str,
+}
+
+priv fn adb_okay(fd: std.os.Fd, what: str) needs { std.sys.Net } fails { BmirrorError } {
+    let status = read_exact(fd, 4)?
+    let text = bytes_to_str_lossy(status)
+    if text == "OKAY" {
+        return
+    }
+    if text == "FAIL" {
+        let len_bytes = read_exact(fd, 4)?
+        let n = hex4_value(len_bytes)
+        let msg = if n > 0 { bytes_to_str_lossy(read_exact(fd, n)?) } else { "" }
+        fail .Adb { detail: "${what} rejected: ${msg}" }
+    }
+    fail .Adb { detail: "${what}: unexpected ADB status ${text}" }
+}
+
+priv fn adb_request_okay(fd: std.os.Fd, payload: str) needs { std.sys.Net } fails { BmirrorError } {
+    send_all(fd, adb_request(payload))?
+    adb_okay(fd, payload)?
+}
+
+priv fn adb_connect(cfg: Config) -> std.os.Fd needs { std.sys.Net } fails { BmirrorError } {
+    connect_tcp(cfg.adb_host, cfg.adb_port)?
+}
+
+priv fn adb_transport(cfg: Config, serial: str) -> std.os.Fd needs { std.sys.Net } fails { BmirrorError } {
+    let fd = adb_connect(cfg)?
+    let ok = try adb_request_okay(fd, "host:transport:${serial}")
+    if ok is .Err(e) {
+        close_quiet(move fd)
+        fail e.clone()
+    }
+    move fd
+}
+
+pub fn adb_pick_serial(cfg: Config) -> str needs { std.sys.Net, std.sys.Stdio } fails { BmirrorError } {
+    if cfg.serial is .Some(serial) {
+        return serial.clone()
+    }
+    let fd = adb_connect(cfg)?
+    defer close_quiet(move fd)
+    send_all(fd, adb_request("host:devices"))?
+    adb_okay(fd, "host:devices")?
+    let len_bytes = read_exact(fd, 4)?
+    let n = hex4_value(len_bytes)
+    let payload = bytes_to_str_lossy(read_exact(fd, n)?)
+    for line in payload.lines() {
+        let parts = line.split("\t")
+        if parts.len() >= 2 && trim_str(parts[1]) == "device" {
+            let serial = trim_str(parts[0])
+            log_line("device ${serial}")
+            return serial
+        }
+    }
+    fail .Adb { detail: "no authorized device in host:devices reply: ${payload}" }
+}
+
+priv fn push_server_jar(cfg: Config, serial: str) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { BmirrorError } {
+    let jar = std.sys.Fs.read(cfg.server_jar) catch {
+        std.sys.IoError { .. } => fail .Bad { detail: "cannot read scrcpy server jar at ${cfg.server_jar} (download scrcpy-server-v5.2 from Genymobile/scrcpy releases, or pass --server-jar)" }
+    }
+    let digest = std.enc.hex_str(std.crypto.sha256(jar))
+    if digest != cfg.server_sha256 {
+        fail .Bad { detail: "scrcpy server jar SHA-256 mismatch: got ${digest}, pinned ${cfg.server_sha256}" }
+    }
+    log_line("server jar ${jar.len()} bytes sha256 verified")
+    let fd = adb_transport(cfg, serial)?
+    defer close_quiet(move fd)
+    adb_request_okay(fd, "sync:")?
+    // 0100644 octal = 33188 decimal; ADB sync mode is st_mode decimal.
+    send_all(fd, sync_send_header(DEVICE_SERVER_PATH, 33188))?
+    let offset: u64 = 0
+    loop {
+        if offset >= jar.len() {
+            break
+        }
+        let chunk = if jar.len() - offset > 65536 { 65536 } else { jar.len() - offset }
+        send_all(fd, sync_data_header(chunk))?
+        send_all(fd, jar[offset..offset + chunk])?
+        offset = offset + chunk
+    }
+    send_all(fd, sync_done(0))?
+    let status = bytes_to_str_lossy(read_exact(fd, 4)?)
+    if status != "OKAY" {
+        let len_bytes = read_exact(fd, 4)?
+        let n = le32(len_bytes, 0)
+        let msg = if n > 0 && n < 65536 { bytes_to_str_lossy(read_exact(fd, n)?) } else { status }
+        fail .Adb { detail: "sync SEND failed: ${msg}" }
+    }
+    send_all(fd, std.bytes.of_str("QUIT"))?
+    log_line("pushed ${DEVICE_SERVER_PATH}")
+}
+
+priv fn hex8(value: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(value & 0x7fff_ffff, 8, std.enc.Case.Lower)
+    bytes_to_str_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn scrcpy_shell_command(cfg: Config, scid: u64) -> str {
+    let cmd = "CLASSPATH=${DEVICE_SERVER_PATH} app_process / com.genymobile.scrcpy.Server ${SCRCPY_VERSION} scid=${hex8(scid)} log_level=info video=true audio=false video_codec=h264 control=true tunnel_forward=true send_device_meta=true send_frame_meta=true send_dummy_byte=true send_stream_meta=true video_bit_rate=${cfg.video_bit_rate}"
+    if cfg.max_size > 0 {
+        cmd.push(" max_size=${cfg.max_size}")
+    }
+    move cmd
+}
+
+priv fn open_abstract_once(cfg: Config, serial: str, scid: u64) -> Option<std.os.Fd> needs { std.sys.Net } fails { BmirrorError } {
+    let fd = adb_transport(cfg, serial)?
+    let sent = try send_all(fd, adb_request("localabstract:scrcpy_${hex8(scid)}"))
+    if sent is .Err(e) {
+        close_quiet(move fd)
+        fail e.clone()
+    }
+    let status = try read_exact(fd, 4)
+    if status is .Err(e) {
+        close_quiet(move fd)
+        fail e.clone()
+    }
+    let bytes = match status { .Ok(b) => b, .Err(_) => [] }
+    if bytes_to_str_lossy(bytes) == "OKAY" {
+        return .Some(move fd)
+    }
+    close_quiet(move fd)
+    .None
+}
+
+priv fn open_abstract(cfg: Config, serial: str, scid: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { BmirrorError } {
+    // The server may need a moment to create its abstract socket; ADB
+    // answers FAIL until it exists, so retry briefly.
+    let attempt: u64 = 0
+    loop {
+        let opened = open_abstract_once(cfg, serial, scid)?
+        match move opened {
+            .Some(fd) => return move fd,
+            .None => {},
+        }
+        attempt = attempt + 1
+        if attempt >= 50 {
+            fail .Adb { detail: "localabstract:scrcpy_${hex8(scid)} never became ready" }
+        }
+        sleep_ms(100)
+    }
+}
+
+pub fn start_device_session(cfg: Config, scid: u64) -> DeviceSession needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { BmirrorError } {
+    let serial = adb_pick_serial(cfg)?
+    push_server_jar(cfg, serial)?
+    let shell = adb_transport(cfg, serial)?
+    errdefer close_quiet(move shell)
+    let command = scrcpy_shell_command(cfg, scid)
+    log_line("launch: shell:${command}")
+    adb_request_okay(shell, "shell:${command}")?
+    // tunnel_forward=true: server accepts video first, then control
+    // (audio=false), and writes one dummy byte on the first socket.
+    let video = open_abstract(cfg, serial, scid)?
+    errdefer close_quiet(move video)
+    let control = open_abstract(cfg, serial, scid)?
+    errdefer close_quiet(move control)
+    let dummy = read_exact(video, 1)?
+    let _ = dummy
+    let name_bytes = read_exact(video, 64)?
+    let name_len: u64 = 0
+    loop {
+        if name_len >= name_bytes.len() || name_bytes[name_len] == 0 {
+            break
+        }
+        name_len = name_len + 1
+    }
+    let name = trim_str(bytes_to_str_lossy(name_bytes[0..name_len]))
+    let codec = bytes_to_str_lossy(read_exact(video, 4)?)
+    if codec != "h264" {
+        fail .Adb { detail: "unexpected video codec id: ${codec}" }
+    }
+    let session = parse_packet_header(read_exact(video, 12)?)
+    if !session.is_session {
+        fail .Adb { detail: "expected scrcpy session meta record" }
+    }
+    log_line("device ${name} ${session.width}x${session.height} codec h264")
+    DeviceSession { video, control, shell, width: session.width, height: session.height, name }
+}
+
+/// Video pump: 12-byte packet headers + Annex-B payloads -> frame channel.
+/// Session records (rotation/resize) update shared dimensions.
+pub fn pump_device_video(move fd: std.os.Fd, shared: Shared) needs { std.sys.Net, std.sys.Stdio, std.sys.Fs } fails { BmirrorError } {
+    defer close_quiet(move fd)
+    loop {
+        let header = read_exact(fd, 12)?
+        let meta = parse_packet_header(header)
+        if meta.is_session {
+            let _ = shared.width.store(meta.width, std.sync.Ordering.SeqCst)
+            let _ = shared.height.store(meta.height, std.sync.Ordering.SeqCst)
+            log_line("session ${meta.width}x${meta.height}")
+            continue
+        }
+        if meta.size > 16 * 1024 * 1024 {
+            fail .Bad { detail: "video packet too large: ${meta.size}" }
+        }
+        let payload = read_exact(fd, meta.size)?
+        publish_frame(shared, move Frame { pts_us: meta.pts_us, flags: meta.flags, payload })
+    }
+}
+
+pub fn publish_frame(shared: Shared, move frame: Frame) needs { std.sys.Fs } {
+    record_frame(shared, frame)
+    if (frame.flags & FLAG_CONFIG) != 0 {
+        shared.config.with { mut slot =>
+            slot = .Some(Frame { pts_us: frame.pts_us, flags: frame.flags, payload: frame.payload.clone() })
+        }
+    }
+    // Latest-wins: a full queue means no viewer is draining, so stale
+    // frames are worthless. Drain and retry once to keep latency bounded.
+    let attempt: u64 = 0
+    loop {
+        let sent = shared.frames.try_send(move frame)
+        match move sent {
+            .Ok(_) => break,
+            .Err(e) => {
+                let recovered = match move e {
+                    .Full { item } => item,
+                    .Closed { item } => item,
+                }
+                frame = recovered
+                attempt = attempt + 1
+                if attempt > 1 {
+                    let _ = shared.dropped.fetch_add(1, std.sync.Ordering.SeqCst)
+                    break
+                }
+                let drained: u64 = 0
+                loop {
+                    let stale = shared.frames.try_recv()
+                    if stale is .Err(_) {
+                        break
+                    }
+                    drained = drained + 1
+                    if drained > 240 {
+                        break
+                    }
+                }
+                let _ = shared.dropped.fetch_add(drained, std.sync.Ordering.SeqCst)
+            }
+        }
+    }
+}
+
+// ---- demo replay ----------------------------------------------------------
+
+pub struct DemoStream {
+    pub width: u64,
+    pub height: u64,
+    pub frames: Vec<Frame>,
+}
+
+pub fn load_demo(path: str) -> DemoStream needs { std.sys.Fs } fails { BmirrorError } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail .Bad { detail: "cannot read demo replay ${path}" }
+    }
+    if data.len() < 12 || bytes_to_str_lossy(data[0..4]) != "BMR1" {
+        fail .Bad { detail: "demo replay ${path} is not a BMR1 file" }
+    }
+    let width = be32(data, 4)
+    let height = be32(data, 8)
+    let frames: Vec<Frame> = []
+    let at: u64 = 12
+    loop {
+        if at + 13 > data.len() {
+            break
+        }
+        let pts = be64(data, at)
+        let flags = data[at + 8]
+        let n = be32(data, at + 9)
+        if at + 13 + n > data.len() {
+            fail .Bad { detail: "truncated demo replay record at ${at}" }
+        }
+        frames.push(Frame { pts_us: pts, flags, payload: data[at + 13..at + 13 + n].to_vec() })
+        at = at + 13 + n
+    }
+    if frames.len() == 0 {
+        fail .Bad { detail: "demo replay ${path} has no frames" }
+    }
+    DemoStream { width, height, frames }
+}
+
+pub fn pump_demo(demo: DemoStream, shared: Shared) needs { std.sys.Clock, std.sys.Fs } {
+    let pts_offset: u64 = 0
+    loop {
+        let last_pts: u64 = 0
+        for frame in demo.frames {
+            if shared.stop.load(std.sync.Ordering.SeqCst) != 0 {
+                return
+            }
+            if frame.pts_us > last_pts {
+                let delta_ms = (frame.pts_us - last_pts) / 1000
+                if delta_ms > 0 && delta_ms <= 1000 {
+                    sleep_ms(delta_ms)
+                }
+                last_pts = frame.pts_us
+            }
+            publish_frame(shared, move Frame {
+                pts_us: frame.pts_us + pts_offset,
+                flags: frame.flags,
+                payload: frame.payload.clone(),
+            })
+        }
+        pts_offset = pts_offset + last_pts + 33333
+        if pts_offset == std.u64.MAX {
+            break
+        }
+    }
+}

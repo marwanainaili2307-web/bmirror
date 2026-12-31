@@ -1,0 +1,276 @@
+namespace bmirror
+
+// Shared config, error type, and socket helpers over std.sys.Net.
+
+@derive(Eq, Show)
+pub enum BmirrorError {
+    Io,
+    Adb { detail: str },
+    Bad { detail: str },
+}
+
+pub struct Config {
+    pub listen_host: str = "0.0.0.0",
+    pub listen_port: u64 = 8080,
+    pub adb_host: str = "127.0.0.1",
+    pub adb_port: u64 = 5037,
+    pub serial: Option<str> = .None,
+    pub server_jar: str = "scrcpy-server-v5.2",
+    pub server_sha256: str = "24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56",
+    pub demo_replay: Option<str> = .None,
+    pub record_path: Option<str> = .None,
+    pub max_size: u64 = 0,
+    pub video_bit_rate: u64 = 8000000,
+}
+
+pub struct Shared {
+    pub frames: std.sync.Channel<Frame>,
+    pub width: std.sync.Atomic<u64>,
+    pub height: std.sync.Atomic<u64>,
+    pub name: std.sync.Mutex<str>,
+    pub config: std.sync.Mutex<Option<Frame>>,
+    pub dropped: std.sync.Atomic<u64>,
+    pub stop: std.sync.Atomic<u64>,
+    pub recorder: std.sync.Channel<std.sys.AtomicFile>,
+    pub recorded: std.sync.Atomic<u64>,
+}
+
+pub fn log_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bmirror: ${text}")
+}
+
+pub fn parse_ipv4(host: str, port: u64) -> std.sys.SocketAddr fails { BmirrorError } {
+    let ip = std.sys.Ipv4Addr.parse(host) catch { std.Malformed { .. } => fail .Bad { detail: "bad IPv4 host: ${host}" } }
+    std.sys.SocketAddr.V4 { ip, port: port.to_u16() }
+}
+
+pub fn connect_tcp(host: str, port: u64) -> std.os.Fd needs { std.sys.Net } fails { BmirrorError } {
+    let addr = parse_ipv4(host, port)?
+    std.sys.Net.connect(addr, .None) catch { std.sys.IoError { .. } => fail .Io }
+}
+
+pub fn send_all(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { BmirrorError } {
+    std.sys.Net.send(fd, bytes) catch { std.sys.IoError { .. } => fail .Io }
+}
+
+pub fn read_exact(fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Net } fails { BmirrorError } {
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop {
+        if out.len() >= n {
+            break
+        }
+        let want = n - out.len()
+        let got = std.sys.Net.recv_upto(fd, mut out, want) catch { std.sys.IoError { .. } => fail .Io }
+        if got == 0 {
+            fail .Io
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// One non-blocking read. None = would block, Some(empty) = EOF.
+pub fn read_some(fd: std.os.Fd, max: u64) -> Option<Vec<u8>> needs { std.sys.Net } fails { BmirrorError } {
+    let out = std.bytes.Bytes.new()
+    let got = std.sys.Net.recv_upto(fd, mut out, max) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.WouldBlock {
+                return .None
+            }
+            fail .Io
+        }
+    }
+    let _ = got
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn set_nonblocking(fd: std.os.Fd, on: bool) needs { std.sys.Net } fails { BmirrorError } {
+    std.sys.Net.set_nonblocking(fd, on) catch { std.sys.IoError { .. } => fail .Io }
+}
+
+pub fn close_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn hex4_value(b: [u8]) -> u64 {
+    let value: u64 = 0
+    for i in 0..4 {
+        let c = b[i]
+        let digit: u64 = if c >= 48 && c <= 57 {
+            (c - 48).to_u64()
+        } else if c >= 97 && c <= 102 {
+            (c - 87).to_u64()
+        } else if c >= 65 && c <= 70 {
+            (c - 55).to_u64()
+        } else {
+            0
+        }
+        value = (value << 4) | digit
+    }
+    value
+}
+
+pub fn bytes_to_str_lossy(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn trim_str(s: str) -> str {
+    s.trim().clone()
+}
+
+pub fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}
+
+pub fn release_shared(move shared: Shared) needs { std.sys.Fs } {
+    std.sync.Channel.release(move shared.frames)
+    std.sync.Channel.close_drain(move shared.recorder) { move file =>
+        std.sys.AtomicFile.abort(move file)
+    }
+    let _ = std.sync.Atomic.into_inner(move shared.stop)
+    let _ = std.sync.Atomic.into_inner(move shared.recorded)
+    let _ = std.sync.Mutex.into_inner(move shared.name)
+    let _ = std.sync.Mutex.into_inner(move shared.config)
+    let _ = std.sync.Atomic.into_inner(move shared.width)
+    let _ = std.sync.Atomic.into_inner(move shared.height)
+    let _ = std.sync.Atomic.into_inner(move shared.dropped)
+}
+
+// ---- .bmr recording -------------------------------------------------------
+// Header: "BMR1" + u32be width + u32be height. Records:
+// [pts_us u64be][flags u8][len u32be][annexb payload]. Written through an
+// AtomicFile so a clean stop (SIGINT/SIGTERM) commits the finished file
+// and a crash never leaves a half-written .bmr at the target path.
+
+pub fn start_recording(shared: Shared, path: str, width: u64, height: u64) needs { std.sys.Fs, std.sys.Stdio } fails { BmirrorError } {
+    let file = std.sys.AtomicFile.create(path, 420) catch {
+        std.sys.IoError { .. } => fail .Bad { detail: "cannot create record file ${path}" }
+    }
+    let head = std.bytes.Bytes.with_capacity(12)
+    head.push_str("BMR1")
+    head.push_u32_be(width.to_u32())
+    head.push_u32_be(height.to_u32())
+    std.sys.AtomicFile.write_all(file, head.view_of()) catch {
+        std.sys.IoError { .. } => {
+            std.sys.AtomicFile.abort(move file)
+            fail .Bad { detail: "cannot write record header ${path}" }
+        }
+    }
+    match shared.recorder.send(move file) {
+        .Ok(_) => {},
+        .Err(e) => {
+            match e {
+                .Full { item } => std.sys.AtomicFile.abort(move item),
+                .Closed { item } => std.sys.AtomicFile.abort(move item),
+            }
+        }
+    }
+    log_line("recording to ${path} (${width}x${height})")
+}
+
+pub fn record_frame(shared: Shared, frame: Frame) needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.with_capacity(13)
+    head.push_u64_be(frame.pts_us)
+    head.push_byte(frame.flags)
+    head.push_u32_be(frame.payload.len().to_u32())
+    let wrote = false
+    let taken = shared.recorder.try_recv()
+    match move taken {
+        .Ok(file) => {
+            let a = try std.sys.AtomicFile.write_all(file, head.view_of())
+            let b = try std.sys.AtomicFile.write_all(file, frame.payload)
+            wrote = a.is_ok() && b.is_ok()
+            match shared.recorder.send(move file) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    match e {
+                        .Full { item } => std.sys.AtomicFile.abort(move item),
+                        .Closed { item } => std.sys.AtomicFile.abort(move item),
+                    }
+                }
+            }
+        }
+        .Err(_) => {},
+    }
+    if wrote {
+        let _ = shared.recorded.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+}
+
+pub fn finish_recording(shared: Shared) needs { std.sys.Fs, std.sys.Stdio } {
+    let taken = shared.recorder.try_recv()
+    match move taken {
+        .Ok(file) => {
+            let count = shared.recorded.load(std.sync.Ordering.SeqCst)
+            let committed = try std.sys.AtomicFile.commit(move file)
+            if committed is .Err(e) {
+                log_line("record commit failed: ${e}")
+            } else {
+                log_line("recorded ${count} frames")
+            }
+        }
+        .Err(_) => {},
+    }
+}
+
+/// SIGINT/SIGTERM watcher: flips shared.stop so serve/pumps exit cleanly
+/// and the recording commits. The watcher must be OPENED on the main
+/// thread (signalfd only receives signals blocked process-wide), then
+/// handed to a forked task through a channel.
+pub fn open_signal_watcher() -> Option<std.sync.Channel<std.sys.SignalWatcher>> needs { std.sys.Signals, std.sys.Stdio } {
+    let opened = try std.sys.Signals.open([.Int, .Term])
+    match move opened {
+        .Ok(watcher) => {
+            let chan: std.sync.Channel<std.sys.SignalWatcher> = std.sync.Channel.new(1)
+            match chan.send(move watcher) {
+                .Ok(_) => .Some(chan),
+                .Err(e) => {
+                    match e {
+                        .Full { item } => {
+                            let closed = try std.sys.SignalWatcher.close(move item)
+                            if closed is .Err(e) {
+                                log_line("signal watcher close failed: ${e}")
+                            }
+                        }
+                        .Closed { item } => {
+                            let closed = try std.sys.SignalWatcher.close(move item)
+                            if closed is .Err(e) {
+                                log_line("signal watcher close failed: ${e}")
+                            }
+                        }
+                    }
+                    std.sync.Channel.close_drain(move chan) { move w =>
+                        let closed = try std.sys.SignalWatcher.close(move w)
+                        if closed is .Err(e) {
+                            log_line("signal watcher close failed: ${e}")
+                        }
+                    }
+                    .None
+                }
+            }
+        }
+        .Err(e) => {
+            log_line("signal watcher unavailable: ${e}")
+            .None
+        }
+    }
+}
+
+pub fn watch_signals(shared: Shared, chan: std.sync.Channel<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio } {
+    let received = try chan.recv()
+    match move received {
+        .Ok(watcher) => {
+            let got = try std.sys.Signals.wait(watcher, .None)
+            if got is .Ok(.Some(sig)) {
+                log_line("signal ${sig}: shutting down")
+            }
+            let _ = shared.stop.store(1, std.sync.Ordering.SeqCst)
+            let closed = try std.sys.SignalWatcher.close(move watcher)
+            if closed is .Err(e) {
+                log_line("signal watcher close failed: ${e}")
+            }
+        }
+        .Err(_) => {},
+    }
+}
