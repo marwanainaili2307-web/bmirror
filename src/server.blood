@@ -22,8 +22,13 @@ priv fn header_value(request: str, name: str) -> Option<str> {
     .None
 }
 
-priv fn read_http_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { BmirrorError } {
+priv fn read_http_head(fd: std.os.Fd, shared: Shared) -> str needs { std.sys.Net, std.sys.Clock } fails { BmirrorError } {
+    // Nonblocking with a deadline: browsers open speculative preconnect
+    // sockets that may never send a request, and one idle socket must
+    // not starve the real WebSocket handshake behind it.
+    set_nonblocking(fd, true)?
     let buf = std.bytes.Bytes.new()
+    let waited_ms: u64 = 0
     loop {
         let text = bytes_to_str_lossy(buf.view_of())
         if text.contains("\r\n\r\n") {
@@ -32,9 +37,15 @@ priv fn read_http_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { Bmirr
         if buf.len() > 16384 {
             fail .Bad { detail: "HTTP head too large" }
         }
-        let got = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => fail .Io }
-        if got == 0 {
+        if shared.stop.load(std.sync.Ordering.SeqCst) != 0 || waited_ms >= 5000 {
             fail .Io
+        }
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if got == 0 {
+            sleep_ms(25)
+            waited_ms = waited_ms + 25
         }
     }
 }
@@ -79,8 +90,8 @@ pub fn serve(cfg: Config, shared: Shared, move control: Option<std.os.Fd>) needs
     }
 }
 
-priv fn handle_client(fd: std.os.Fd, shared: Shared, mut control_slot: Option<std.os.Fd>) needs { std.sys.Net, std.sys.Stdio } fails { BmirrorError } {
-    let request = read_http_head(fd)?
+priv fn handle_client(fd: std.os.Fd, shared: Shared, mut control_slot: Option<std.os.Fd>) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { BmirrorError } {
+    let request = read_http_head(fd, shared)?
     let first_line = request.lines()[0]
     let parts = first_line.split(" ")
     if parts.len() < 2 {
@@ -88,6 +99,7 @@ priv fn handle_client(fd: std.os.Fd, shared: Shared, mut control_slot: Option<st
         return
     }
     let path = parts[1]
+    log_line("http ${parts[0]} ${path}")
     if path == "/" || path == "/index.html" {
         send_all(fd, http_response("200 OK", "text/html; charset=utf-8", std.bytes.of_str(index_page())))? 
         return

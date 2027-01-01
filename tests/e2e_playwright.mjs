@@ -23,11 +23,25 @@ page.on("console", (msg) => {
 page.on("pageerror", (err) => errors.push("pageerror: " + err.message));
 
 await page.goto(URL, { waitUntil: "load", timeout: 30000 });
-await page.waitForFunction(
-  () => window.__bmirror && window.__bmirror.decoded >= 1,
-  null,
-  { timeout: 60000 }
-);
+try {
+  await page.waitForFunction(
+    () => window.__bmirror && window.__bmirror.decoded >= 1,
+    null,
+    { timeout: 60000 }
+  );
+} catch (e) {
+  const dump = await page.evaluate(() => ({
+    state: window.__bmirror,
+    status: document.getElementById("status").textContent,
+    hud: document.getElementById("hud").textContent,
+  })).catch((err) => ({ dumpError: err.message }));
+  console.log("TIMEOUT DUMP " + JSON.stringify(dump));
+  console.log("consoleErrors=" + errors.length + " " + errors.join(" | "));
+  await page.screenshot({ path: "bmirror-live.png", fullPage: true }).catch(() => {});
+  await context.close().catch(() => {});
+  await browser.close().catch(() => {});
+  throw e;
+}
 const s0 = await page.evaluate(() => ({ ...window.__bmirror }));
 console.log("codec=" + s0.codec);
 console.log("configSupported=" + s0.configSupported);
