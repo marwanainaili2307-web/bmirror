@@ -34,6 +34,8 @@ jobs:
           google-chrome --version
           npm init -y >/dev/null
           npm install playwright-core@1.49.1
+          npx playwright-core install ffmpeg
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
