@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bmirror — Android mirror in your browser (Blood + WebCodecs)</title>
+<meta name="description" content="Live browser WebCodecs replay of a real Android 14 CI capture, decoded by a pure-Blood scrcpy client. 0 server upload.">
+<style>
+  :root{color-scheme:dark;--bg:#0b0d10;--panel:#14181d;--line:#262d36;--text:#e8edf2;--muted:#93a1b0;--accent:#ff4d4d}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column;align-items:center;min-height:100dvh;padding:20px 16px 28px;gap:14px}
+  header{text-align:center;max-width:640px}
+  h1{margin:0;font-size:28px;letter-spacing:-.02em}
+  h1 span{color:var(--accent)}
+  .sub{color:var(--muted);margin:6px 0 0}
+  .notice{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 14px;color:var(--muted);font-size:13.5px;max-width:640px;text-align:center}
+  .notice b{color:var(--text);font-weight:600}
+  #hud{font-variant-numeric:tabular-nums;color:var(--muted);font-size:13px;text-align:center}
+  #status{color:var(--muted);font-size:13px;text-align:center;min-height:1.4em}
+  canvas{background:#000;border:1px solid var(--line);border-radius:24px;max-height:62dvh;width:auto;max-width:92vw;box-shadow:0 18px 50px rgba(0,0,0,.55)}
+  .controls{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+  button{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:999px;padding:9px 20px;font:inherit;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  a{color:var(--accent)}
+  footer{color:var(--muted);font-size:13px;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>b<span>mirror</span></h1>
+  <p class="sub">Android screen mirror &amp; control in any browser — pure Blood server, ~696 KiB binary, 0 deps, 0 KB client install.</p>
+</header>
+<div class="notice"><b>Live browser WebCodecs replay</b> of a real Android 14 CI capture (0 server upload). This page fetches a 321 KB <code>.bmr</code> recording and decodes the H.264 stream locally with <code>VideoDecoder</code>.</div>
+<canvas id="screen" width="320" height="640" aria-label="Android screen replay"></canvas>
+<div id="hud">loading demo.bmr…</div>
+<div id="status"></div>
+<div class="controls">
+  <button id="play" type="button">Pause</button>
+  <button id="restart" type="button">Restart</button>
+</div>
+<footer><a href="https://github.com/marwanainaili2307-web/bmirror">github.com/marwanainaili2307-web/bmirror</a> · E2E verified on Android 14 KVM + scrcpy-server v5.2 + Chrome WebCodecs</footer>
+<script>
+"use strict";
+const canvas=document.getElementById("screen"),ctx=canvas.getContext("2d");
+const hud=document.getElementById("hud"),statusEl=document.getElementById("status");
+const state={supported:typeof VideoDecoder!=="undefined",decoded:0,errors:0,codec:null,configSupported:null,records:0,keyframes:0};
+window.__bmirror=state;
+function setStatus(s){statusEl.textContent=s;state.status=s;}
+function splitNals(data){
+  const nals=[];let start=-1;
+  for(let i=0;i+3<data.length;i++){
+    let off=-1;
+    if(data[i]===0&&data[i+1]===0&&data[i+2]===0&&data[i+3]===1)off=i+4;
+    else if(data[i]===0&&data[i+1]===0&&data[i+2]===1)off=i+3;
+    if(off>0){if(start>=0)nals.push(data.subarray(start,i));start=off;i=off-1;}
+  }
+  if(start>=0)nals.push(data.subarray(start));
+  return nals.filter(n=>n.length>0);
+}
+function findSps(data){
+  for(const n of splitNals(data)){
+    if((n[0]&31)===7&&n.length>3){
+      const hex=v=>v.toString(16).padStart(2,"0").toUpperCase();
+      return "avc1."+hex(n[1])+hex(n[2])+hex(n[3]);
+    }
+  }
+  return null;
+}
+function makeDescription(config){
+  const nals=splitNals(config);
+  const sps=nals.find(n=>(n[0]&31)===7),pps=nals.find(n=>(n[0]&31)===8);
+  if(!sps||!pps)return null;
+  const out=new Uint8Array(11+sps.length+pps.length);
+  out[0]=1;out[1]=sps[1];out[2]=sps[2];out[3]=sps[3];out[4]=0xff;out[5]=0xe1;
+  out[6]=sps.length>>8;out[7]=sps.length&255;out.set(sps,8);
+  const at=8+sps.length;
+  out[at]=1;out[at+1]=pps.length>>8;out[at+2]=pps.length&255;out.set(pps,at+3);
+  return out;
+}
+function toAvcc(payload){
+  const parts=splitNals(payload).filter(n=>{const t=n[0]&31;return t===1||t===5;});
+  let total=0;for(const n of parts)total+=4+n.length;
+  const out=new Uint8Array(total);let at=0;
+  for(const n of parts){
+    out[at]=n.length>>>24;out[at+1]=n.length>>>16;out[at+2]=n.length>>>8;out[at+3]=n.length;
+    out.set(n,at+4);at+=4+n.length;
+  }
+  return out;
+}
+function parseBmr(buf){
+  const data=new Uint8Array(buf);
+  if(data.length<12||String.fromCharCode(...data.subarray(0,4))!=="BMR1")throw new Error("not a BMR1 file");
+  const dv=new DataView(buf);
+  const width=dv.getUint32(4),height=dv.getUint32(8),records=[];
+  let at=12;
+  while(at+13<=data.length){
+    const pts=Number(dv.getBigUint64(at)),flags=data[at+8],len=dv.getUint32(at+9);
+    if(at+13+len>data.length)throw new Error("truncated record at "+at);
+    records.push({pts,flags,payload:data.subarray(at+13,at+13+len)});
+    at+=13+len;
+  }
+  return {width,height,records,bytes:data.length};
+}
+let stream=null,decoder=null,playing=true,index=0,ptsOffset=0,lastPts=0,timer=null;
+let decodeMs=0,hudFrames=0,lastHud=performance.now();
+function updateHud(){
+  const now=performance.now(),dt=(now-lastHud)/1000;
+  if(dt>=0.5){
+    hud.textContent=stream.width+"×"+stream.height+" · "+state.codec+" · decoded "+state.decoded+
+      " · "+Math.round(hudFrames/dt)+" fps · decode "+decodeMs.toFixed(1)+" ms · demo.bmr "+stream.bytes+" B";
+    hudFrames=0;lastHud=now;
+  }
+}
+async function makeDecoder(configPayload){
+  const codec=findSps(configPayload);
+  if(!codec)throw new Error("no SPS in config record");
+  state.codec=codec;
+  const description=makeDescription(configPayload);
+  const support=await VideoDecoder.isConfigSupported({codec,description,optimizeForLatency:true});
+  state.configSupported=!!support.supported;
+  if(!support.supported)throw new Error("H.264 "+codec+" not supported by this browser's WebCodecs");
+  const dec=new VideoDecoder({
+    output(frame){
+      const t0=performance.now();
+      if(canvas.width!==frame.displayWidth||canvas.height!==frame.displayHeight){
+        canvas.width=frame.displayWidth;canvas.height=frame.displayHeight;
+      }
+      ctx.drawImage(frame,0,0);frame.close();
+      state.decoded++;hudFrames++;
+      decodeMs=decodeMs*0.9+(performance.now()-t0)*0.1;
+      updateHud();
+    },
+    error(e){state.errors++;setStatus("decode error: "+e.message);decoder=null;}
+  });
+  dec.configure({codec,description,optimizeForLatency:true});
+  return dec;
+}
+async function step(){
+  if(!playing||!stream)return;
+  const rec=stream.records[index];
+  const delay=index===0?0:Math.min(1000,Math.max(0,(rec.pts-lastPts)/1000));
+  lastPts=rec.pts;
+  index++;
+  if(index>=stream.records.length){index=0;ptsOffset+=lastPts+33333;lastPts=0;}
+  timer=setTimeout(async()=>{
+    try{
+      if(rec.flags&1){
+        if(!decoder)decoder=await makeDecoder(rec.payload);
+      }else if(decoder){
+        const avcc=toAvcc(rec.payload);
+        if(avcc.length)decoder.decode(new EncodedVideoChunk({
+          type:(rec.flags&2)?"key":"delta",timestamp:rec.pts+ptsOffset,data:avcc}));
+      }
+    }catch(e){state.errors++;setStatus(e.message);}
+    step();
+  },delay);
+}
+document.getElementById("play").onclick=e=>{
+  playing=!playing;
+  e.target.textContent=playing?"Pause":"Play";
+  if(playing)step();else clearTimeout(timer);
+};
+document.getElementById("restart").onclick=()=>{
+  clearTimeout(timer);index=0;lastPts=0;ptsOffset+=10000000;
+  if(decoder){try{decoder.close();}catch(e){}decoder=null;}
+  if(playing)step();
+};
+(async()=>{
+  if(!state.supported){
+    setStatus("WebCodecs VideoDecoder is unavailable in this browser — try Chrome/Edge 94+ or Safari 16.4+.");
+    hud.textContent="unsupported browser";
+    return;
+  }
+  try{
+    const res=await fetch("./demo.bmr");
+    if(!res.ok)throw new Error("demo.bmr fetch failed: HTTP "+res.status);
+    stream=parseBmr(await res.arrayBuffer());
+    state.records=stream.records.length;
+    state.keyframes=stream.records.filter(r=>r.flags&2).length;
+    canvas.width=stream.width;canvas.height=stream.height;
+    setStatus("replaying real Android 14 capture · "+stream.records.length+" records · "+state.keyframes+" keyframes");
+    step();
+  }catch(e){setStatus(e.message);hud.textContent="failed to load demo";}
+})();
+</script>
+</body>
+</html>

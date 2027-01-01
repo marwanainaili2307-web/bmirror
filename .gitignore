@@ -8,3 +8,7 @@
 *.obj
 /bmirror
 /scrcpy-server-v5.2
+/artifacts/
+/package.json
+/package-lock.json
+/node_modules/
