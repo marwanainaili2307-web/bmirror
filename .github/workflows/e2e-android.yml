@@ -2,9 +2,9 @@ name: e2e-android
 on:
   push:
     branches: [main]
-    paths-ignore: ['docs/**', '*.md']
+    paths-ignore: ['docs/**', '*.md', '.gitattributes']
   pull_request:
-    paths-ignore: ['docs/**', '*.md']
+    paths-ignore: ['docs/**', '*.md', '.gitattributes']
   workflow_dispatch:
 jobs:
   e2e:
